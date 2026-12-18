@@ -3,7 +3,7 @@
   <PropertyGroup>
     <AssemblyName>oomtm450PuckMod_CurvedStick</AssemblyName>
     <TargetFramework>net4.8</TargetFramework>
-    <Version>0.4.1</Version>
+    <Version>0.4.2</Version>
     <RootNamespace>oomtm450PuckMod_CurvedStick</RootNamespace>
   </PropertyGroup>
 
