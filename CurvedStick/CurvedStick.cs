@@ -59,6 +59,12 @@ namespace oomtm450PuckMod_CurvedStick {
         private const string CURVED_STICK_COLLIDER_MESH_NAME_PREFIX = "curvedStickColliderMesh_";
 
         /// <summary>
+        /// Const string, prefix of the name of the skinned blade tape meshes created by the mod (client-side).
+        /// Must not start with the prefix of the stick meshes, the tape would be mistaken for the stick.
+        /// </summary>
+        private const string CURVED_STICK_TAPE_MESH_NAME_PREFIX = "curvedStickTapeMesh_";
+
+        /// <summary>
         /// Const string, tag used by the game for the blade colliders of a stick.
         /// </summary>
         private const string STICK_BLADE_TAG = "Stick Blade";
@@ -111,7 +117,10 @@ namespace oomtm450PuckMod_CurvedStick {
         /// </summary>
         private static int _askServerForStartupDataCount = 0;
 
-        private static Mesh _originalTapeMesh = null;
+        /// <summary>
+        /// Dictionary of Mesh and Mesh, skinned copies made by the mod (value) of the blade tape meshes wound by the game (key).
+        /// </summary>
+        private static readonly Dictionary<Mesh, Mesh> _curvedTapeMeshes = new Dictionary<Mesh, Mesh>();
 
         /// <summary>
         /// Bool, true if the client asked to be warned because of versionning problems.
@@ -488,17 +497,11 @@ namespace oomtm450PuckMod_CurvedStick {
             [HarmonyPriority(Priority.VeryLow)]
             public static bool Prefix(StickMesh __instance) {
                 try {
+                    // The game only destroys the material of the stick here. The tapes use meshes and materials
+                    // shared by the tape cache of the game, so they must not be destroyed.
                     MeshRenderer stickMeshRenderer = GetPrivateField<MeshRenderer>(typeof(StickMesh), __instance, "stickMeshRenderer");
                     if (stickMeshRenderer != null && stickMeshRenderer.material != null)
                         UnityEngine.Object.Destroy(stickMeshRenderer.material);
-
-                    MeshRenderer shaftTapeMeshRenderer = GetPrivateField<MeshRenderer>(typeof(StickMesh), __instance, "shaftTapeMeshRenderer");
-                    if (shaftTapeMeshRenderer != null && shaftTapeMeshRenderer.material != null)
-                        UnityEngine.Object.Destroy(shaftTapeMeshRenderer.material);
-
-                    MeshRenderer bladeTapeMeshRenderer = GetPrivateField<MeshRenderer>(typeof(StickMesh), __instance, "bladeTapeMeshRenderer");
-                    if (bladeTapeMeshRenderer != null && bladeTapeMeshRenderer.material != null)
-                        UnityEngine.Object.Destroy(bladeTapeMeshRenderer.material);
                 }
                 catch (Exception ex) {
                     Logging.LogError($"Error in {nameof(StickMesh_OnDestroy_Patch)} Prefix().\n{ex}");
@@ -510,7 +513,7 @@ namespace oomtm450PuckMod_CurvedStick {
 
         /// <summary>
         /// Class that patches the SetBladeTapeID event from StickMesh.
-        /// Used to give the material set by the game to the curved blade tape of the mod.
+        /// Used to give the tape just wound by the game to the curved blade tape of the mod.
         /// </summary>
         [HarmonyPatch(typeof(StickMesh), nameof(StickMesh.SetBladeTapeID))]
         public class StickMesh_SetBladeTapeID_Patch {
@@ -521,14 +524,16 @@ namespace oomtm450PuckMod_CurvedStick {
                     return;
 
                 try {
-                    foreach (SkinnedMeshRenderer curvedTapeRenderer in __instance.GetComponentsInChildren<SkinnedMeshRenderer>(true)) {
-                        if (curvedTapeRenderer.gameObject.name != CURVED_TAPE_NAME || !curvedTapeRenderer.transform.parent)
-                            continue;
+                    // Nothing to do if the stick has not been curved by the mod yet.
+                    MeshFilter tapeMeshFilter = GetBladeTapeMeshFilter(__instance.gameObject);
+                    if (!tapeMeshFilter || !tapeMeshFilter.transform.Find(CURVED_TAPE_NAME))
+                        return;
 
-                        MeshRenderer tapeMeshRenderer = curvedTapeRenderer.transform.parent.GetComponent<MeshRenderer>();
-                        if (tapeMeshRenderer)
-                            curvedTapeRenderer.sharedMaterials = tapeMeshRenderer.sharedMaterials;
-                    }
+                    GameObject stickGameObject = GetStickGameObject(__instance.gameObject);
+                    if (!stickGameObject)
+                        return;
+
+                    SetCurvedTapeClient(tapeMeshFilter, stickGameObject.GetComponent<SkinnedMeshRenderer>());
                 }
                 catch (Exception ex) {
                     Logging.LogError($"Error in {nameof(StickMesh_SetBladeTapeID_Patch)} Postfix().\n{ex}");
@@ -905,9 +910,9 @@ namespace oomtm450PuckMod_CurvedStick {
             }
 
             // Fallback on the reference kept by the game if the objects are not named as expected.
-            MeshRenderer bladeTapeMeshRenderer = GetStickMeshField<MeshRenderer>(stickMesh, "bladeTapeMeshRenderer");
-            if (bladeTapeMeshRenderer)
-                return bladeTapeMeshRenderer.GetComponent<MeshFilter>();
+            StickMesh stickMeshComponent = GetStickMeshComponent(stickMesh);
+            if (stickMeshComponent && stickMeshComponent.BladeTapeRenderer)
+                return stickMeshComponent.BladeTapeRenderer.GetComponent<MeshFilter>();
 
             return null;
         }
@@ -1053,9 +1058,16 @@ namespace oomtm450PuckMod_CurvedStick {
                 if (replaceOldStick) {
                     Material[] originalMeshRendererSharedMaterials = originalMeshRenderer.sharedMaterials;
                     UnityEngine.Object.DestroyImmediate(originalMeshRenderer);
-                    UnityEngine.Object.DestroyImmediate(stickGameObject.GetComponent<MeshFilter>());
 
+                    // The MeshFilter of the stick is kept : the game winds the tapes of the stick around its mesh
+                    // every time a tape is changed, and the tapes disappear if it is gone.
                     skinnedMeshRenderer = stickGameObject.AddComponent<SkinnedMeshRenderer>();
+                    if (!skinnedMeshRenderer) {
+                        LogErrorOnce("The curved stick can't be added next to the mesh of the stick, the tapes of the stick won't be updated when they are changed.");
+                        UnityEngine.Object.DestroyImmediate(stickGameObject.GetComponent<MeshFilter>());
+                        skinnedMeshRenderer = stickGameObject.AddComponent<SkinnedMeshRenderer>();
+                    }
+
                     if (skinnedMeshRenderer.sharedMesh != null)
                         UnityEngine.GameObject.Destroy(skinnedMeshRenderer.sharedMesh);
                     skinnedMeshRenderer.sharedMesh = DuplicateMesh(prefabSkinnedMeshRenderer.sharedMesh);
@@ -1125,23 +1137,7 @@ namespace oomtm450PuckMod_CurvedStick {
                     return;
                 }
 
-                SkinnedMeshRenderer prefabSkinnedMeshRendererTape = null;
-                if (_curvedStickAsset.Meshes.TryGetValue(CurvedStickAsset.TAPE, out GameObject tapePrefab) && tapePrefab)
-                    prefabSkinnedMeshRendererTape = tapePrefab.GetComponentInChildren<SkinnedMeshRenderer>();
-
-                if (prefabSkinnedMeshRendererTape && prefabSkinnedMeshRendererTape.sharedMesh)
-                    SetCurvedTapeClient(tapeMeshFilter, skinnedMeshRenderer, prefabSkinnedMeshRendererTape);
-                else {
-                    // Assets without the tape : the tape can't follow the curve, so it is hidden when the stick is curved.
-                    if (_originalTapeMesh == null)
-                        _originalTapeMesh = tapeMeshFilter.sharedMesh;
-                    if (tapeMeshFilter.sharedMesh != null && tapeMeshFilter.sharedMesh != _originalTapeMesh)
-                        UnityEngine.GameObject.Destroy(tapeMeshFilter.sharedMesh);
-                    if (curve.NoCurve)
-                        tapeMeshFilter.sharedMesh = _originalTapeMesh;
-                    else
-                        tapeMeshFilter.sharedMesh = null;
-                }
+                SetCurvedTapeClient(tapeMeshFilter, skinnedMeshRenderer);
             }
             catch (Exception ex) {
                 Logging.LogError($"Error in {nameof(SetCurvedStickMagicClient)}.\n{ex}");
@@ -1149,15 +1145,13 @@ namespace oomtm450PuckMod_CurvedStick {
         }
 
         /// <summary>
-        /// Method that replaces the blade tape of the game by a skinned blade tape that uses the bones of the curved stick,
+        /// Method that replaces the blade tape of the game by a skinned copy of it that uses the bones of the curved stick,
         /// so the tape follows the curve of the blade. (client-side)
-        /// The renderer of the game is kept (but not rendered), because the game still uses it to set the material of the tape.
+        /// The renderer of the game is kept (but not rendered), because the game still winds the tape on it when the tape is changed.
         /// </summary>
         /// <param name="tapeMeshFilter">MeshFilter, MeshFilter of the blade tape of the game.</param>
         /// <param name="stickSkinnedMeshRenderer">SkinnedMeshRenderer, renderer of the curved stick.</param>
-        /// <param name="prefabSkinnedMeshRendererTape">SkinnedMeshRenderer, renderer of the tape from the assets of the mod.</param>
-        private static void SetCurvedTapeClient(MeshFilter tapeMeshFilter, SkinnedMeshRenderer stickSkinnedMeshRenderer,
-            SkinnedMeshRenderer prefabSkinnedMeshRendererTape) {
+        private static void SetCurvedTapeClient(MeshFilter tapeMeshFilter, SkinnedMeshRenderer stickSkinnedMeshRenderer) {
             try {
                 MeshRenderer tapeMeshRenderer = tapeMeshFilter.GetComponent<MeshRenderer>();
                 if (!tapeMeshRenderer || !stickSkinnedMeshRenderer)
@@ -1172,8 +1166,6 @@ namespace oomtm450PuckMod_CurvedStick {
                     curvedTapeGameObject.transform.SetParent(tapeMeshFilter.transform, false);
 
                     curvedTapeRenderer = curvedTapeGameObject.AddComponent<SkinnedMeshRenderer>();
-                    curvedTapeRenderer.sharedMesh = prefabSkinnedMeshRendererTape.sharedMesh;
-                    curvedTapeRenderer.localBounds = prefabSkinnedMeshRendererTape.localBounds;
                     curvedTapeRenderer.shadowCastingMode = tapeMeshRenderer.shadowCastingMode;
                     curvedTapeRenderer.receiveShadows = tapeMeshRenderer.receiveShadows;
                     curvedTapeRenderer.lightProbeUsage = tapeMeshRenderer.lightProbeUsage;
@@ -1181,16 +1173,300 @@ namespace oomtm450PuckMod_CurvedStick {
                     curvedTapeRenderer.renderingLayerMask = tapeMeshRenderer.renderingLayerMask;
                 }
 
-                // The tape mesh has the same bones than the stick mesh, so using the bones of the stick curves both at the same time.
+                // The game winds a new tape mesh every time the tape is changed, and has none when the blade has no tape.
+                Mesh tapeMesh = tapeMeshFilter.sharedMesh;
+                Mesh curvedTapeMesh = tapeMesh ? GetCurvedTapeMesh(tapeMesh, tapeMeshFilter.transform, stickSkinnedMeshRenderer) : null;
+                if (!curvedTapeMesh) {
+                    // No tape, or a tape that can't be curved : the renderer of the game is shown as is.
+                    curvedTapeRenderer.sharedMesh = null;
+                    curvedTapeRenderer.enabled = false;
+                    tapeMeshRenderer.forceRenderingOff = false;
+                    return;
+                }
+
+                // The curved tape is bound to the bones of the stick, so curving the stick curves both at the same time.
+                curvedTapeRenderer.sharedMesh = curvedTapeMesh;
                 curvedTapeRenderer.bones = stickSkinnedMeshRenderer.bones;
                 curvedTapeRenderer.rootBone = stickSkinnedMeshRenderer.rootBone;
+                curvedTapeRenderer.localBounds = stickSkinnedMeshRenderer.localBounds;
                 curvedTapeRenderer.sharedMaterials = tapeMeshRenderer.sharedMaterials;
+                curvedTapeRenderer.enabled = true;
 
                 tapeMeshRenderer.forceRenderingOff = true;
             }
             catch (Exception ex) {
                 Logging.LogError($"Error in {nameof(SetCurvedTapeClient)}.\n{ex}");
             }
+        }
+
+        /// <summary>
+        /// Function that returns a copy of a blade tape mesh wound by the game that is skinned on the bones of the curved stick.
+        /// Every vertex of the tape gets the bone weights of the closest point of the surface of the stick, so the tape stays on the blade.
+        /// The game shares its tape meshes between the sticks, so the copies are shared the same way.
+        /// </summary>
+        /// <param name="tapeMesh">Mesh, blade tape mesh wound by the game.</param>
+        /// <param name="tapeTransform">Transform, transform of the blade tape of the game.</param>
+        /// <param name="stickSkinnedMeshRenderer">SkinnedMeshRenderer, renderer of the curved stick.</param>
+        /// <returns>Mesh, skinned copy of the tape mesh or null if it can't be made.</returns>
+        private static Mesh GetCurvedTapeMesh(Mesh tapeMesh, Transform tapeTransform, SkinnedMeshRenderer stickSkinnedMeshRenderer) {
+            if (_curvedTapeMeshes.TryGetValue(tapeMesh, out Mesh curvedTapeMesh) && curvedTapeMesh)
+                return curvedTapeMesh;
+
+            // Remove the copies of the tape meshes that the game has destroyed.
+            foreach (KeyValuePair<Mesh, Mesh> destroyedTapeMesh in _curvedTapeMeshes.Where(x => !x.Key).ToList()) {
+                if (destroyedTapeMesh.Value)
+                    UnityEngine.Object.Destroy(destroyedTapeMesh.Value);
+                _curvedTapeMeshes.Remove(destroyedTapeMesh.Key);
+            }
+
+            Mesh stickMesh = stickSkinnedMeshRenderer.sharedMesh;
+            Transform[] bones = stickSkinnedMeshRenderer.bones;
+            int rootBoneIndex = Array.IndexOf(bones, stickSkinnedMeshRenderer.rootBone);
+            if (!stickMesh || rootBoneIndex < 0 || !tapeMesh.isReadable) {
+                LogErrorOnce("The blade tape can't be read or the curved stick has no root bone, the blade tape can't follow the curve.");
+                return null;
+            }
+
+            Matrix4x4[] bindposes = stickMesh.bindposes;
+            Vector3[] stickVertices = stickMesh.vertices;
+            BoneWeight[] stickBoneWeights = stickMesh.boneWeights;
+            int[] stickTriangles = stickMesh.triangles;
+            Vector3[] tapeVertices = tapeMesh.vertices;
+            if (bindposes.Length != bones.Length || stickBoneWeights.Length != stickVertices.Length || stickTriangles.Length < 3 || tapeVertices.Length == 0) {
+                LogErrorOnce("The curved stick mesh has no usable bone weights, the blade tape can't follow the curve.");
+                return null;
+            }
+
+            // The root bone is never rotated by the curve, so it gives where the mesh of the stick is, whatever the curve currently is.
+            Matrix4x4 stickMeshToWorld = bones[rootBoneIndex].localToWorldMatrix * bindposes[rootBoneIndex];
+            Matrix4x4 tapeToStickMesh = stickMeshToWorld.inverse * tapeTransform.localToWorldMatrix;
+
+            Vector3[] tapePoints = new Vector3[tapeVertices.Length];
+            Bounds tapeBounds = new Bounds(tapeToStickMesh.MultiplyPoint3x4(tapeVertices[0]), Vector3.zero);
+            for (int i = 0; i < tapeVertices.Length; i++) {
+                tapePoints[i] = tapeToStickMesh.MultiplyPoint3x4(tapeVertices[i]);
+                tapeBounds.Encapsulate(tapePoints[i]);
+            }
+            tapeBounds.Expand(0.1f);
+
+            // Only the triangles of the stick that are near the tape are used, with a sphere around each one to skip the far ones quickly.
+            List<int> nearTriangles = new List<int>();
+            List<Vector3> nearCenters = new List<Vector3>();
+            List<float> nearRadiuses = new List<float>();
+            for (int pass = 0; pass < 2 && nearTriangles.Count == 0; pass++) {
+                for (int i = 0; i + 2 < stickTriangles.Length; i += 3) {
+                    Vector3 a = stickVertices[stickTriangles[i]];
+                    Vector3 b = stickVertices[stickTriangles[i + 1]];
+                    Vector3 c = stickVertices[stickTriangles[i + 2]];
+
+                    // Second pass : no triangle near the tape, so all of them are used.
+                    if (pass == 0) {
+                        Bounds triangleBounds = new Bounds(a, Vector3.zero);
+                        triangleBounds.Encapsulate(b);
+                        triangleBounds.Encapsulate(c);
+                        if (!triangleBounds.Intersects(tapeBounds))
+                            continue;
+                    }
+
+                    Vector3 center = (a + b + c) / 3f;
+                    nearTriangles.Add(i);
+                    nearCenters.Add(center);
+                    nearRadiuses.Add(Mathf.Sqrt(Mathf.Max((a - center).sqrMagnitude, Mathf.Max((b - center).sqrMagnitude, (c - center).sqrMagnitude))));
+                }
+            }
+
+            BoneWeight[] tapeBoneWeights = new BoneWeight[tapeVertices.Length];
+            int[] blendBones = new int[12];
+            float[] blendWeights = new float[12];
+            for (int i = 0; i < tapePoints.Length; i++) {
+                Vector3 point = tapePoints[i];
+                float closestSqrDistance = float.MaxValue;
+                int closestTriangle = -1;
+                float closestU = 0f, closestV = 0f, closestW = 0f;
+
+                for (int j = 0; j < nearTriangles.Count; j++) {
+                    float distanceToSphere = (point - nearCenters[j]).magnitude - nearRadiuses[j];
+                    if (distanceToSphere > 0f && distanceToSphere * distanceToSphere >= closestSqrDistance)
+                        continue;
+
+                    int triangle = nearTriangles[j];
+                    float sqrDistance = GetClosestPointOnTriangle(point, stickVertices[stickTriangles[triangle]], stickVertices[stickTriangles[triangle + 1]],
+                        stickVertices[stickTriangles[triangle + 2]], out float u, out float v, out float w);
+
+                    // Never true for a degenerate triangle, because its distance is not a number.
+                    if (sqrDistance < closestSqrDistance) {
+                        closestSqrDistance = sqrDistance;
+                        closestTriangle = triangle;
+                        closestU = u;
+                        closestV = v;
+                        closestW = w;
+                    }
+                }
+
+                if (closestTriangle == -1) {
+                    tapeBoneWeights[i] = new BoneWeight { boneIndex0 = rootBoneIndex, weight0 = 1f };
+                    continue;
+                }
+
+                int blendCount = 0;
+                AddBoneWeight(blendBones, blendWeights, ref blendCount, stickBoneWeights[stickTriangles[closestTriangle]], closestU);
+                AddBoneWeight(blendBones, blendWeights, ref blendCount, stickBoneWeights[stickTriangles[closestTriangle + 1]], closestV);
+                AddBoneWeight(blendBones, blendWeights, ref blendCount, stickBoneWeights[stickTriangles[closestTriangle + 2]], closestW);
+                tapeBoneWeights[i] = GetBoneWeight(blendBones, blendWeights, blendCount, rootBoneIndex);
+            }
+
+            Matrix4x4[] tapeBindposes = new Matrix4x4[bindposes.Length];
+            for (int i = 0; i < bindposes.Length; i++)
+                tapeBindposes[i] = bindposes[i] * tapeToStickMesh;
+
+            curvedTapeMesh = UnityEngine.Object.Instantiate(tapeMesh);
+            curvedTapeMesh.name = CURVED_STICK_TAPE_MESH_NAME_PREFIX + new System.Random().Next(1000000);
+            curvedTapeMesh.boneWeights = tapeBoneWeights;
+            curvedTapeMesh.bindposes = tapeBindposes;
+
+            _curvedTapeMeshes[tapeMesh] = curvedTapeMesh;
+            return curvedTapeMesh;
+        }
+
+        /// <summary>
+        /// Function that finds the closest point to a point on a triangle.
+        /// </summary>
+        /// <param name="p">Vector3, point to find the closest point for.</param>
+        /// <param name="a">Vector3, first corner of the triangle.</param>
+        /// <param name="b">Vector3, second corner of the triangle.</param>
+        /// <param name="c">Vector3, third corner of the triangle.</param>
+        /// <param name="u">Float, weight of the first corner in the closest point.</param>
+        /// <param name="v">Float, weight of the second corner in the closest point.</param>
+        /// <param name="w">Float, weight of the third corner in the closest point.</param>
+        /// <returns>Float, squared distance between the point and the closest point. Not a number if the triangle is degenerate.</returns>
+        private static float GetClosestPointOnTriangle(Vector3 p, Vector3 a, Vector3 b, Vector3 c, out float u, out float v, out float w) {
+            Vector3 ab = b - a;
+            Vector3 ac = c - a;
+            Vector3 ap = p - a;
+            float d1 = Vector3.Dot(ab, ap);
+            float d2 = Vector3.Dot(ac, ap);
+            Vector3 bp = p - b;
+            float d3 = Vector3.Dot(ab, bp);
+            float d4 = Vector3.Dot(ac, bp);
+            Vector3 cp = p - c;
+            float d5 = Vector3.Dot(ab, cp);
+            float d6 = Vector3.Dot(ac, cp);
+            float va = d3 * d6 - d5 * d4;
+            float vb = d5 * d2 - d1 * d6;
+            float vc = d1 * d4 - d3 * d2;
+
+            if (d1 <= 0f && d2 <= 0f) { // Closest to the first corner.
+                u = 1f;
+                v = 0f;
+                w = 0f;
+            }
+            else if (d3 >= 0f && d4 <= d3) { // Closest to the second corner.
+                u = 0f;
+                v = 1f;
+                w = 0f;
+            }
+            else if (vc <= 0f && d1 >= 0f && d3 <= 0f) { // Closest to the edge between the first and second corners.
+                v = d1 / (d1 - d3);
+                u = 1f - v;
+                w = 0f;
+            }
+            else if (d6 >= 0f && d5 <= d6) { // Closest to the third corner.
+                u = 0f;
+                v = 0f;
+                w = 1f;
+            }
+            else if (vb <= 0f && d2 >= 0f && d6 <= 0f) { // Closest to the edge between the first and third corners.
+                w = d2 / (d2 - d6);
+                u = 1f - w;
+                v = 0f;
+            }
+            else if (va <= 0f && d4 - d3 >= 0f && d5 - d6 >= 0f) { // Closest to the edge between the second and third corners.
+                w = (d4 - d3) / ((d4 - d3) + (d5 - d6));
+                u = 0f;
+                v = 1f - w;
+            }
+            else { // Closest to the inside of the triangle.
+                float denominator = 1f / (va + vb + vc);
+                v = vb * denominator;
+                w = vc * denominator;
+                u = 1f - v - w;
+            }
+
+            return (p - (a * u + b * v + c * w)).sqrMagnitude;
+        }
+
+        /// <summary>
+        /// Method that adds the bones of a BoneWeight to a list of bones being blended.
+        /// </summary>
+        /// <param name="bones">Array of int, indexes of the bones being blended.</param>
+        /// <param name="weights">Array of float, weights of the bones being blended.</param>
+        /// <param name="count">Int, number of bones being blended.</param>
+        /// <param name="boneWeight">BoneWeight, bones to add.</param>
+        /// <param name="factor">Float, share of the BoneWeight in the blend.</param>
+        private static void AddBoneWeight(int[] bones, float[] weights, ref int count, BoneWeight boneWeight, float factor) {
+            AddBoneWeight(bones, weights, ref count, boneWeight.boneIndex0, boneWeight.weight0 * factor);
+            AddBoneWeight(bones, weights, ref count, boneWeight.boneIndex1, boneWeight.weight1 * factor);
+            AddBoneWeight(bones, weights, ref count, boneWeight.boneIndex2, boneWeight.weight2 * factor);
+            AddBoneWeight(bones, weights, ref count, boneWeight.boneIndex3, boneWeight.weight3 * factor);
+        }
+
+        private static void AddBoneWeight(int[] bones, float[] weights, ref int count, int bone, float weight) {
+            if (!(weight > 0f))
+                return;
+
+            for (int i = 0; i < count; i++) {
+                if (bones[i] == bone) {
+                    weights[i] += weight;
+                    return;
+                }
+            }
+
+            bones[count] = bone;
+            weights[count++] = weight;
+        }
+
+        /// <summary>
+        /// Function that makes a BoneWeight with the four heaviest bones of a list of bones being blended.
+        /// </summary>
+        /// <param name="bones">Array of int, indexes of the bones being blended.</param>
+        /// <param name="weights">Array of float, weights of the bones being blended.</param>
+        /// <param name="count">Int, number of bones being blended.</param>
+        /// <param name="defaultBone">Int, index of the bone to use if there is no bone being blended.</param>
+        /// <returns>BoneWeight, normalized weights of the four heaviest bones.</returns>
+        private static BoneWeight GetBoneWeight(int[] bones, float[] weights, int count, int defaultBone) {
+            // Put the four heaviest bones first.
+            int keptCount = Math.Min(count, 4);
+            float total = 0f;
+            for (int i = 0; i < keptCount; i++) {
+                int heaviest = i;
+                for (int j = i + 1; j < count; j++) {
+                    if (weights[j] > weights[heaviest])
+                        heaviest = j;
+                }
+
+                (bones[i], bones[heaviest]) = (bones[heaviest], bones[i]);
+                (weights[i], weights[heaviest]) = (weights[heaviest], weights[i]);
+                total += weights[i];
+            }
+
+            if (keptCount == 0 || !(total > 0f))
+                return new BoneWeight { boneIndex0 = defaultBone, weight0 = 1f };
+
+            BoneWeight boneWeight = new BoneWeight { boneIndex0 = bones[0], weight0 = weights[0] / total };
+            if (keptCount > 1) {
+                boneWeight.boneIndex1 = bones[1];
+                boneWeight.weight1 = weights[1] / total;
+            }
+            if (keptCount > 2) {
+                boneWeight.boneIndex2 = bones[2];
+                boneWeight.weight2 = weights[2] / total;
+            }
+            if (keptCount > 3) {
+                boneWeight.boneIndex3 = bones[3];
+                boneWeight.weight3 = weights[3] / total;
+            }
+
+            return boneWeight;
         }
 
         private static void SetCurvedStickMagicServer(GameObject gameObject, SkinnedMeshRenderer prefabSkinnedMeshRenderer, Configs.ClientConfig curve,
@@ -1510,6 +1786,11 @@ namespace oomtm450PuckMod_CurvedStick {
                 _askServerForStartupDataCount = 0;
                 _playersCurve.Clear();
                 _chatManager = null;
+                foreach (Mesh curvedTapeMesh in _curvedTapeMeshes.Values) {
+                    if (curvedTapeMesh)
+                        UnityEngine.Object.Destroy(curvedTapeMesh);
+                }
+                _curvedTapeMeshes.Clear();
                 lock (_loggedErrors)
                     _loggedErrors.Clear();
 
