@@ -74,6 +74,11 @@ namespace oomtm450PuckMod_CurvedStick {
         /// Const string, name of the GameObject created by the mod to render the curved blade tape.
         /// </summary>
         private const string CURVED_TAPE_NAME = Constants.MOD_NAME + "_bladetape";
+
+        /// <summary>
+        /// Const string, name of the GameObject created by the mod to render the curved stick.
+        /// </summary>
+        private const string CURVED_STICK_NAME = Constants.MOD_NAME + "_stick";
         #endregion
 
         #region Fields/Properties
@@ -122,6 +127,12 @@ namespace oomtm450PuckMod_CurvedStick {
         /// Dictionary of Mesh and Mesh, skinned copies made by the mod (value) of the blade tape meshes wound by the game (key).
         /// </summary>
         private static readonly Dictionary<Mesh, Mesh> _curvedTapeMeshes = new Dictionary<Mesh, Mesh>();
+
+        /// <summary>
+        /// List of GameObject, GameObjects added by the mod to the sticks to render the curved stick and the curved blade tape.
+        /// Each one is the child of the renderer of the game that it replaces.
+        /// </summary>
+        private static readonly List<GameObject> _createdGameObjects = new List<GameObject>();
 
         /// <summary>
         /// Bool, true if the client asked to be warned because of versionning problems.
@@ -490,25 +501,31 @@ namespace oomtm450PuckMod_CurvedStick {
         }
 
         /// <summary>
-        /// Class that patches the OnDestroy event from StickMesh.
+        /// Class that patches the SetSkinID event from StickMesh.
+        /// Used to give the material set by the game to the curved stick of the mod.
         /// </summary>
-        [HarmonyPatch(typeof(StickMesh), "OnDestroy")]
-        public class StickMesh_OnDestroy_Patch {
-            [HarmonyPrefix]
-            [HarmonyPriority(Priority.VeryLow)]
-            public static bool Prefix(StickMesh __instance) {
+        [HarmonyPatch(typeof(StickMesh), nameof(StickMesh.SetSkinID))]
+        public class StickMesh_SetSkinID_Patch {
+            [HarmonyPostfix]
+            public static void Postfix(StickMesh __instance) {
+                // If this is the server, do not use the patch.
+                if (ServerFunc.IsDedicatedServer())
+                    return;
+
                 try {
-                    // The game only destroys the material of the stick here. The tapes use meshes and materials
-                    // shared by the tape cache of the game, so they must not be destroyed.
-                    MeshRenderer stickMeshRenderer = GetPrivateField<MeshRenderer>(typeof(StickMesh), __instance, "stickMeshRenderer");
-                    if (stickMeshRenderer != null && stickMeshRenderer.material != null)
-                        UnityEngine.Object.Destroy(stickMeshRenderer.material);
+                    GameObject stickGameObject = GetStickGameObject(__instance.gameObject);
+                    if (!stickGameObject)
+                        return;
+
+                    // Nothing to do if the stick has not been curved by the mod yet.
+                    SkinnedMeshRenderer curvedStickRenderer = GetCurvedStickRenderer(stickGameObject);
+                    MeshRenderer stickMeshRenderer = stickGameObject.GetComponent<MeshRenderer>();
+                    if (curvedStickRenderer && stickMeshRenderer)
+                        curvedStickRenderer.sharedMaterials = stickMeshRenderer.sharedMaterials;
                 }
                 catch (Exception ex) {
-                    Logging.LogError($"Error in {nameof(StickMesh_OnDestroy_Patch)} Prefix().\n{ex}");
+                    Logging.LogError($"Error in {nameof(StickMesh_SetSkinID_Patch)} Postfix().\n{ex}");
                 }
-
-                return false;
             }
         }
 
@@ -534,7 +551,7 @@ namespace oomtm450PuckMod_CurvedStick {
                     if (!stickGameObject)
                         return;
 
-                    SetCurvedTapeClient(tapeMeshFilter, stickGameObject.GetComponent<SkinnedMeshRenderer>());
+                    SetCurvedTapeClient(tapeMeshFilter, GetCurvedStickRenderer(stickGameObject));
                 }
                 catch (Exception ex) {
                     Logging.LogError($"Error in {nameof(StickMesh_SetBladeTapeID_Patch)} Postfix().\n{ex}");
@@ -883,18 +900,22 @@ namespace oomtm450PuckMod_CurvedStick {
             if (stickTransform)
                 return stickTransform.gameObject;
 
-            // Fallback if the objects are not named as expected : stick that already has been replaced by the mod.
-            SkinnedMeshRenderer curvedStickRenderer = stickMesh.GetComponentsInChildren<SkinnedMeshRenderer>(true)
-                .FirstOrDefault(x => x.sharedMesh != null && x.sharedMesh.name.StartsWith(CURVED_STICK_MESH_NAME_PREFIX));
-            if (curvedStickRenderer)
-                return curvedStickRenderer.gameObject;
-
-            // Fallback if the objects are not named as expected : original stick renderer kept by the game.
+            // Fallback on the reference kept by the game if the objects are not named as expected.
             MeshRenderer stickMeshRenderer = GetStickMeshField<MeshRenderer>(stickMesh, "stickMeshRenderer");
             if (stickMeshRenderer)
                 return stickMeshRenderer.gameObject;
 
             return null;
+        }
+
+        /// <summary>
+        /// Function that finds the renderer of the curved stick added by the mod to a stick. (client-side)
+        /// </summary>
+        /// <param name="stickGameObject">GameObject, GameObject containing the renderer of the stick of the game.</param>
+        /// <returns>SkinnedMeshRenderer, renderer of the curved stick or null if the stick has not been curved by the mod yet.</returns>
+        private static SkinnedMeshRenderer GetCurvedStickRenderer(GameObject stickGameObject) {
+            Transform curvedStickTransform = stickGameObject.transform.Find(CURVED_STICK_NAME);
+            return curvedStickTransform ? curvedStickTransform.GetComponent<SkinnedMeshRenderer>() : null;
         }
 
         /// <summary>
@@ -1020,6 +1041,35 @@ namespace oomtm450PuckMod_CurvedStick {
         }
         #endregion
 
+        /// <summary>
+        /// Method that keeps track of a GameObject added by the mod to a stick, to remove it when the mod is disabled.
+        /// </summary>
+        /// <param name="gameObject">GameObject, GameObject added by the mod.</param>
+        private static void AddCreatedGameObject(GameObject gameObject) {
+            _createdGameObjects.RemoveAll(x => !x);
+            _createdGameObjects.Add(gameObject);
+        }
+
+        /// <summary>
+        /// Method that removes the curved sticks and curved blade tapes added by the mod, and shows the ones of the game again.
+        /// </summary>
+        private static void RemoveCreatedGameObjects() {
+            foreach (GameObject createdGameObject in _createdGameObjects) {
+                if (!createdGameObject)
+                    continue;
+
+                if (createdGameObject.transform.parent) {
+                    MeshRenderer originalMeshRenderer = createdGameObject.transform.parent.GetComponent<MeshRenderer>();
+                    if (originalMeshRenderer)
+                        originalMeshRenderer.forceRenderingOff = false;
+                }
+
+                UnityEngine.Object.Destroy(createdGameObject);
+            }
+
+            _createdGameObjects.Clear();
+        }
+
         private static void ChangeLayerOfAllChild(Transform transform, int layer) {
             try {
                 for (int i = 0; i < transform.childCount; i++)
@@ -1041,37 +1091,30 @@ namespace oomtm450PuckMod_CurvedStick {
                     return;
                 }
 
-                MeshRenderer originalMeshRenderer = null;
-                SkinnedMeshRenderer skinnedMeshRenderer = null;
-                bool replaceOldStick = true;
-                try {
-                    originalMeshRenderer = stickGameObject.GetComponent<MeshRenderer>();
-                    if (originalMeshRenderer == null) {
-                        replaceOldStick = false;
-                        skinnedMeshRenderer = stickGameObject.GetComponent<SkinnedMeshRenderer>();
-                    }
-                }
-                catch {
-                    replaceOldStick = false;
-                    skinnedMeshRenderer = stickGameObject.GetComponent<SkinnedMeshRenderer>();
+                // The renderer of the game is kept (but not rendered) : the game still uses it to set the skin of the stick,
+                // to wind the tapes around its mesh, and to destroy its material when the stick is destroyed.
+                // The curved stick is rendered by a child of it.
+                MeshRenderer originalMeshRenderer = stickGameObject.GetComponent<MeshRenderer>();
+                if (!originalMeshRenderer) {
+                    LogErrorOnce("Stick mesh renderer not found in the stick, the curve can't be shown.");
+                    return;
                 }
 
-                if (replaceOldStick) {
-                    Material[] originalMeshRendererSharedMaterials = originalMeshRenderer.sharedMaterials;
-                    UnityEngine.Object.DestroyImmediate(originalMeshRenderer);
+                SkinnedMeshRenderer skinnedMeshRenderer = GetCurvedStickRenderer(stickGameObject);
+                if (!skinnedMeshRenderer) {
+                    GameObject curvedStickGameObject = new GameObject(CURVED_STICK_NAME) {
+                        layer = stickGameObject.layer,
+                    };
+                    curvedStickGameObject.transform.SetParent(stickGameObject.transform, false);
+                    AddCreatedGameObject(curvedStickGameObject);
 
-                    // The MeshFilter of the stick is kept : the game winds the tapes of the stick around its mesh
-                    // every time a tape is changed, and the tapes disappear if it is gone.
-                    skinnedMeshRenderer = stickGameObject.AddComponent<SkinnedMeshRenderer>();
-                    if (!skinnedMeshRenderer) {
-                        LogErrorOnce("The curved stick can't be added next to the mesh of the stick, the tapes of the stick won't be updated when they are changed.");
-                        UnityEngine.Object.DestroyImmediate(stickGameObject.GetComponent<MeshFilter>());
-                        skinnedMeshRenderer = stickGameObject.AddComponent<SkinnedMeshRenderer>();
-                    }
-
-                    if (skinnedMeshRenderer.sharedMesh != null)
-                        UnityEngine.GameObject.Destroy(skinnedMeshRenderer.sharedMesh);
+                    skinnedMeshRenderer = curvedStickGameObject.AddComponent<SkinnedMeshRenderer>();
                     skinnedMeshRenderer.sharedMesh = DuplicateMesh(prefabSkinnedMeshRenderer.sharedMesh);
+                    skinnedMeshRenderer.shadowCastingMode = originalMeshRenderer.shadowCastingMode;
+                    skinnedMeshRenderer.receiveShadows = originalMeshRenderer.receiveShadows;
+                    skinnedMeshRenderer.lightProbeUsage = originalMeshRenderer.lightProbeUsage;
+                    skinnedMeshRenderer.reflectionProbeUsage = originalMeshRenderer.reflectionProbeUsage;
+                    skinnedMeshRenderer.renderingLayerMask = originalMeshRenderer.renderingLayerMask;
 
                     // --- 1. Get the bone mapping ---
                     // Create a dictionary of the target skeleton's bones for efficient lookup
@@ -1097,6 +1140,11 @@ namespace oomtm450PuckMod_CurvedStick {
                         }
                         else {
                             Logging.LogError($"Could not find bone '{boneName}' in the target skeleton.");
+                            foreach (Transform newBone in newBones) {
+                                if (newBone)
+                                    UnityEngine.Object.Destroy(newBone.gameObject);
+                            }
+                            UnityEngine.Object.Destroy(curvedStickGameObject);
                             return;
                         }
                     }
@@ -1107,7 +1155,7 @@ namespace oomtm450PuckMod_CurvedStick {
                         if (parent != null && boneMap.ContainsKey(parent.name))
                             newBones[i].SetParent(newBones.First(x => x.name.StartsWith(parent.name)), false);
                         else
-                            newBones[i].SetParent(stickGameObject.transform, false);
+                            newBones[i].SetParent(curvedStickGameObject.transform, false);
 
                         newBones[i].localPosition = boneInfo.Values.First(x => x.parentIndex == i).localPosition;
                         newBones[i].localRotation = boneInfo.Values.First(x => x.parentIndex == i).localRotation;
@@ -1119,14 +1167,12 @@ namespace oomtm450PuckMod_CurvedStick {
 
                     skinnedMeshRenderer.bones = newBones;
                     skinnedMeshRenderer.rootBone = skinnedMeshRenderer.bones.First(x => x.name.StartsWith("Base"));
-                    if (skinnedMeshRenderer.sharedMaterials != null) {
-                        foreach (Material material in skinnedMeshRenderer.sharedMaterials)
-                            UnityEngine.GameObject.Destroy(material);
-                    }
-                    skinnedMeshRenderer.sharedMaterials = originalMeshRendererSharedMaterials;
 
-                    skinnedMeshRenderer.rootBone.SetParent(stickGameObject.transform, false);
+                    skinnedMeshRenderer.rootBone.SetParent(curvedStickGameObject.transform, false);
                 }
+
+                skinnedMeshRenderer.sharedMaterials = originalMeshRenderer.sharedMaterials;
+                originalMeshRenderer.forceRenderingOff = true;
 
                 // Set stick mesh values.
                 SetTransformRotationForCurve(skinnedMeshRenderer, handedness, curve);
@@ -1165,6 +1211,7 @@ namespace oomtm450PuckMod_CurvedStick {
                         layer = tapeMeshFilter.gameObject.layer,
                     };
                     curvedTapeGameObject.transform.SetParent(tapeMeshFilter.transform, false);
+                    AddCreatedGameObject(curvedTapeGameObject);
 
                     curvedTapeRenderer = curvedTapeGameObject.AddComponent<SkinnedMeshRenderer>();
                     curvedTapeRenderer.shadowCastingMode = tapeMeshRenderer.shadowCastingMode;
@@ -1787,6 +1834,7 @@ namespace oomtm450PuckMod_CurvedStick {
                 _askServerForStartupDataCount = 0;
                 _playersCurve.Clear();
                 _chatManager = null;
+                RemoveCreatedGameObjects();
                 foreach (Mesh curvedTapeMesh in _curvedTapeMeshes.Values) {
                     if (curvedTapeMesh)
                         UnityEngine.Object.Destroy(curvedTapeMesh);
